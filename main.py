@@ -8,6 +8,9 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+BOT_TOKEN = "9270545890:AAHu1VAbNmMhwezrN7SWB-T4D0SUJDLYeIU"
+os.environ["BOT_TOKEN"] = BOT_TOKEN
+
 from bot_controller import create_bot_controller  # noqa: E402
 from db import init_db, list_accounts  # noqa: E402
 from engine import UserbotPool  # noqa: E402
@@ -22,9 +25,8 @@ async def main() -> None:
     logger_service = LoggerService()
     pool = UserbotPool(logger_service=logger_service)
     bot = create_bot_controller(pool)
-    bot_token = os.getenv("BOT_TOKEN", "").strip()
 
-    await bot.start(bot_token=bot_token)
+    await bot.start(bot_token=BOT_TOKEN)
     ok_log, log_status = await logger_service.start_or_reload()
     print(f"[RelayCast] Logger status: {log_status}" if ok_log else f"[RelayCast] Logger warning: {log_status}")
     print("[RelayCast] Bot controller online. Send /start or /help to your bot on Telegram.")
