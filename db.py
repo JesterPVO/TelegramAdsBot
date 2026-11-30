@@ -2,16 +2,35 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any, Optional
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional
 
 import aiosqlite
 
 DB_PATH = os.getenv("DB_PATH", "adbot.db")
 
 
-async def init_db() -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+@asynccontextmanager
+async def get_db() -> AsyncIterator[aiosqlite.Connection]:
+    db = await aiosqlite.connect(DB_PATH, timeout=15.0)
+    try:
+        db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
+        yield db
+    finally:
+        await db.close()
+
+
+async def _ensure_column(db: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
+    async with db.execute(f"PRAGMA table_info({table})") as cur:
+        cols = {row[1] for row in await cur.fetchall()}
+    if column not in cols:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
+async def init_db() -> None:
+    async with get_db() as db:
+        await db.execute("PRAGMA journal_mode = WAL")
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS accounts (
@@ -25,6 +44,7 @@ async def init_db() -> None:
                 cooldown_until INTEGER DEFAULT 0,
                 daily_sent INTEGER NOT NULL DEFAULT 0,
                 daily_limit INTEGER NOT NULL DEFAULT 80,
+                total_sent INTEGER NOT NULL DEFAULT 0,
                 last_reset_date TEXT NOT NULL DEFAULT '',
                 last_error TEXT DEFAULT '',
                 created_at INTEGER NOT NULL
@@ -37,6 +57,8 @@ async def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_id TEXT UNIQUE NOT NULL,
                 title TEXT NOT NULL DEFAULT '',
+                group_link TEXT NOT NULL DEFAULT '',
+                invite_hash TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_sent_at INTEGER DEFAULT 0,
                 last_status TEXT DEFAULT '',
@@ -52,6 +74,7 @@ async def init_db() -> None:
                 message_template TEXT NOT NULL,
                 media_url TEXT DEFAULT '',
                 sender_mode TEXT NOT NULL DEFAULT 'userbot',
+                target_scope TEXT NOT NULL DEFAULT 'all',
                 delay_min_sec INTEGER NOT NULL DEFAULT 20,
                 delay_max_sec INTEGER NOT NULL DEFAULT 45,
                 cycle_interval_min INTEGER NOT NULL DEFAULT 60,
@@ -69,9 +92,10 @@ async def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS campaign_targets (
                 campaign_id INTEGER NOT NULL,
-                chat_id TEXT NOT NULL,
-                PRIMARY KEY (campaign_id, chat_id),
-                FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+                target_id INTEGER NOT NULL,
+                PRIMARY KEY (campaign_id, target_id),
+                FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+                FOREIGN KEY (target_id) REFERENCES targets(id) ON DELETE CASCADE
             )
             """
         )
@@ -89,12 +113,88 @@ async def init_db() -> None:
             )
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+        # Safe migrations for pre-existing databases
+        await _ensure_column(db, "accounts", "total_sent", "total_sent INTEGER NOT NULL DEFAULT 0")
+        await _ensure_column(db, "targets", "group_link", "group_link TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(db, "targets", "invite_hash", "invite_hash TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(db, "campaigns", "target_scope", "target_scope TEXT NOT NULL DEFAULT 'all'")
+
+        async with db.execute("PRAGMA table_info(campaign_targets)") as cur:
+            ct_cols = {row[1] for row in await cur.fetchall()}
+        if "chat_id" in ct_cols and "target_id" not in ct_cols:
+            await db.execute(
+                """
+                CREATE TABLE campaign_targets_v2 (
+                    campaign_id INTEGER NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    PRIMARY KEY (campaign_id, target_id),
+                    FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+                    FOREIGN KEY (target_id) REFERENCES targets(id) ON DELETE CASCADE
+                )
+                """
+            )
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO campaign_targets_v2 (campaign_id, target_id)
+                SELECT ct.campaign_id, t.id
+                FROM campaign_targets ct
+                JOIN targets t ON t.chat_id = ct.chat_id
+                """
+            )
+            await db.execute("DROP TABLE campaign_targets")
+            await db.execute("ALTER TABLE campaign_targets_v2 RENAME TO campaign_targets")
+            await db.execute(
+                """
+                UPDATE campaigns
+                SET target_scope = 'selected'
+                WHERE id IN (SELECT DISTINCT campaign_id FROM campaign_targets)
+                """
+            )
+
         await db.commit()
 
 
 def _today_utc() -> str:
     return time.strftime("%Y-%m-%d", time.gmtime())
 
+
+# ─────────────────────────── Settings ───────────────────────────
+
+async def get_setting(key: str, default: str = "") -> str:
+    async with get_db() as db:
+        async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+            return str(row["value"]) if row else default
+
+
+async def set_setting(key: str, value: str) -> None:
+    async with get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+        await db.commit()
+
+
+async def get_all_settings() -> dict[str, str]:
+    async with get_db() as db:
+        async with db.execute("SELECT key, value FROM settings") as cur:
+            return {str(r["key"]): str(r["value"]) for r in await cur.fetchall()}
+
+
+# ─────────────────────────── Accounts ───────────────────────────
 
 async def upsert_account(
     label: str,
@@ -106,18 +206,19 @@ async def upsert_account(
 ) -> int:
     now = int(time.time())
     today = _today_utc()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with get_db() as db:
         await db.execute(
             """
             INSERT INTO accounts (
                 label, phone, username, telegram_id, session_string,
-                status, cooldown_until, daily_sent, daily_limit, last_reset_date, created_at
-            ) VALUES (?, ?, ?, ?, ?, 'active', 0, 0, ?, ?, ?)
+                status, cooldown_until, daily_sent, daily_limit, total_sent, last_reset_date, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', 0, 0, ?, 0, ?, ?)
             ON CONFLICT(phone) DO UPDATE SET
                 label = excluded.label,
                 username = excluded.username,
                 telegram_id = excluded.telegram_id,
                 session_string = excluded.session_string,
+                daily_limit = excluded.daily_limit,
                 status = 'active',
                 cooldown_until = 0,
                 last_error = ''
@@ -127,14 +228,13 @@ async def upsert_account(
         await db.commit()
         async with db.execute("SELECT id FROM accounts WHERE phone = ?", (phone,)) as cur:
             row = await cur.fetchone()
-            return int(row[0]) if row else 0
+            return int(row["id"]) if row else 0
 
 
 async def list_accounts() -> list[dict[str, Any]]:
     today = _today_utc()
     now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
+    async with get_db() as db:
         await db.execute(
             "UPDATE accounts SET daily_sent = 0, last_reset_date = ? WHERE last_reset_date != ?",
             (today, today),
@@ -148,8 +248,16 @@ async def list_accounts() -> list[dict[str, Any]]:
             return [dict(r) for r in await cur.fetchall()]
 
 
+async def get_account(account_id: int) -> Optional[dict[str, Any]]:
+    accounts = await list_accounts()
+    for acc in accounts:
+        if int(acc["id"]) == account_id:
+            return acc
+    return None
+
+
 async def set_account_status(account_id: int, status: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with get_db() as db:
         cur = await db.execute(
             "UPDATE accounts SET status = ?, cooldown_until = 0 WHERE id = ?",
             (status, account_id),
@@ -158,9 +266,26 @@ async def set_account_status(account_id: int, status: str) -> bool:
         return cur.rowcount > 0
 
 
+async def set_account_daily_limit(account_id: int, daily_limit: int) -> bool:
+    async with get_db() as db:
+        cur = await db.execute(
+            "UPDATE accounts SET daily_limit = ? WHERE id = ?",
+            (max(1, daily_limit), account_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def delete_account(account_id: int) -> bool:
+    async with get_db() as db:
+        cur = await db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def set_account_cooldown(account_id: int, seconds: int, reason: str) -> None:
     until = int(time.time()) + max(10, seconds)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with get_db() as db:
         await db.execute(
             "UPDATE accounts SET status = 'cooldown', cooldown_until = ?, last_error = ? WHERE id = ?",
             (until, reason[:300], account_id),
@@ -169,211 +294,86 @@ async def set_account_cooldown(account_id: int, seconds: int, reason: str) -> No
 
 
 async def mark_account_sent(account_id: int) -> None:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with get_db() as db:
         await db.execute(
-            "UPDATE accounts SET daily_sent = daily_sent + 1, last_error = '' WHERE id = ?",
+            "UPDATE accounts SET daily_sent = daily_sent + 1, total_sent = total_sent + 1, last_error = '' WHERE id = ?",
             (account_id,),
         )
         await db.commit()
 
 
-async def add_target(chat_id: str, title: str = "") -> None:
-    now = int(time.time())
-    clean_id = chat_id.strip()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO targets (chat_id, title, enabled, created_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE targets.title END,
-                enabled = 1
-            """,
-            (clean_id, title.strip(), now),
-        )
-        await db.commit()
+# ─────────────────────────── Targets / Group Links ───────────────────────────
 
-
-async def remove_target(chat_id: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("DELETE FROM targets WHERE chat_id = ?", (chat_id.strip(),))
-        await db.commit()
-        return cur.rowcount > 0
-
-
-async def list_targets(only_enabled: bool = True) -> list[dict[str, Any]]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        query = (
-            "SELECT * FROM targets WHERE enabled = 1 ORDER BY id ASC"
-            if only_enabled
-            else "SELECT * FROM targets ORDER BY id ASC"
-        )
-        async with db.execute(query) as cur:
-            return [dict(r) for r in await cur.fetchall()]
-
-
-async def update_target_status(chat_id: str, status: str) -> None:
-    now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE targets SET last_sent_at = ?, last_status = ? WHERE chat_id = ?",
-            (now, status, chat_id),
-        )
-        await db.commit()
-
-
-async def create_campaign(
-    name: str,
-    message_template: str,
-    cycle_interval_min: int = 60,
-    delay_min_sec: int = 20,
-    delay_max_sec: int = 45,
-    sender_mode: str = "userbot",
-    media_url: str = "",
-    target_ids: Optional[list[str]] = None,
+async def add_target(
+    chat_id: str,
+    title: str = "",
+    group_link: str = "",
+    invite_hash: str = "",
 ) -> int:
     now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            """
-            INSERT INTO campaigns (
-                name, message_template, media_url, sender_mode,
-                delay_min_sec, delay_max_sec, cycle_interval_min, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'paused', ?)
-            """,
-            (
-                name.strip(),
-                message_template,
-                media_url.strip(),
-                sender_mode,
-                max(5, delay_min_sec),
-                max(delay_min_sec, delay_max_sec),
-                max(0, cycle_interval_min),
-                now,
-            ),
-        )
-        campaign_id = int(cur.lastrowid or 0)
-        for chat_id in target_ids or []:
-            clean_id = chat_id.strip()
-            if clean_id:
-                await db.execute(
-                    "INSERT OR IGNORE INTO campaign_targets (campaign_id, chat_id) VALUES (?, ?)",
-                    (campaign_id, clean_id),
-                )
-        await db.commit()
-        return campaign_id
+    clean_id = chat_id.strip()
+    clean_title = title.strip()
+    clean_link = group_link.strip()
+    clean_hash = invite_hash.strip()
 
+    async with get_db() as db:
+        if clean_link:
+            async with db.execute(
+                "SELECT id FROM targets WHERE chat_id = ? OR group_link = ?",
+                (clean_id, clean_link),
+            ) as cur:
+                existing = await cur.fetchone()
+                if existing:
+                    tid = int(existing["id"])
+                    await db.execute(
+                        """
+                        UPDATE targets SET
+                            title = CASE WHEN ? != '' THEN ? ELSE title END,
+                            group_link = CASE WHEN ? != '' THEN ? ELSE group_link END,
+                            invite_hash = CASE WHEN ? != '' THEN ? ELSE invite_hash END,
+                            enabled = 1
+                        WHERE id = ?
+                        """,
+                        (clean_title, clean_title, clean_link, clean_link, clean_hash, clean_hash, tid),
+                    )
+                    await db.commit()
+                    return tid
 
-async def get_campaign_target_ids(campaign_id: int) -> set[str]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT chat_id FROM campaign_targets WHERE campaign_id = ?",
-            (campaign_id,),
-        ) as cur:
-            rows = await cur.fetchall()
-            return {str(r[0]) for r in rows}
-
-
-async def set_campaign_mode(campaign_id: int, sender_mode: str) -> bool:
-    if sender_mode not in ("userbot", "bot", "hybrid"):
-        return False
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(
-            "UPDATE campaigns SET sender_mode = ? WHERE id = ?",
-            (sender_mode, campaign_id),
-        )
-        await db.commit()
-        return cur.rowcount > 0
-
-
-async def list_campaigns() -> list[dict[str, Any]]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM campaigns ORDER BY id ASC") as cur:
-            return [dict(r) for r in await cur.fetchall()]
-
-
-async def get_due_campaigns() -> list[dict[str, Any]]:
-    now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT * FROM campaigns WHERE status = 'active' AND (next_run_at = 0 OR next_run_at <= ?)",
-            (now,),
-        ) as cur:
-            return [dict(r) for r in await cur.fetchall()]
-
-
-async def set_campaign_status(campaign_id: int, status: str, run_immediately: bool = False) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        if run_immediately:
-            cur = await db.execute(
-                "UPDATE campaigns SET status = ?, next_run_at = 0 WHERE id = ?",
-                (status, campaign_id),
-            )
-        else:
-            cur = await db.execute(
-                "UPDATE campaigns SET status = ? WHERE id = ?",
-                (status, campaign_id),
-            )
-        await db.commit()
-        return cur.rowcount > 0
-
-
-async def update_campaign_after_dispatch(
-    campaign_id: int,
-    sent_delta: int,
-    failed_delta: int,
-    rotation_index: int,
-    next_run_at: int,
-    completed: bool = False,
-) -> None:
-    now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        status_clause = ", status = 'completed'" if completed else ""
-        await db.execute(
-            f"""
-            UPDATE campaigns SET
-                total_sent = total_sent + ?,
-                total_failed = total_failed + ?,
-                rotation_index = ?,
-                last_run_at = ?,
-                next_run_at = ?
-                {status_clause}
-            WHERE id = ?
-            """,
-            (sent_delta, failed_delta, rotation_index, now, next_run_at, campaign_id),
-        )
-        await db.commit()
-
-
-async def log_dispatch(
-    campaign_id: Optional[int],
-    account_id: Optional[int],
-    account_label: str,
-    target_chat_id: str,
-    status: str,
-    error_message: str = "",
-) -> None:
-    now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO dispatch_logs (
-                campaign_id, account_id, account_label, target_chat_id, status, error_message, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO targets (chat_id, title, group_link, invite_hash, enabled, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE targets.title END,
+                group_link = CASE WHEN excluded.group_link != '' THEN excluded.group_link ELSE targets.group_link END,
+                invite_hash = CASE WHEN excluded.invite_hash != '' THEN excluded.invite_hash ELSE targets.invite_hash END,
+                enabled = 1
             """,
-            (campaign_id, account_id, account_label, target_chat_id, status, error_message[:400], now),
+            (clean_id, clean_title, clean_link, clean_hash, now),
         )
         await db.commit()
+        async with db.execute("SELECT id FROM targets WHERE chat_id = ?", (clean_id,)) as cur:
+            row = await cur.fetchone()
+            return int(row["id"]) if row else 0
 
 
-async def list_recent_logs(limit: int = 15) -> list[dict[str, Any]]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT * FROM dispatch_logs ORDER BY id DESC LIMIT ?",
-            (max(1, min(limit, 50)),),
-        ) as cur:
-            return [dict(r) for r in await cur.fetchall()]
+async def get_target(target_id: int) -> Optional[dict[str, Any]]:
+    async with get_db() as db:
+        async with db.execute("SELECT * FROM targets WHERE id = ?", (target_id,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+
+async def toggle_target_enabled(target_id: int) -> Optional[bool]:
+    async with get_db() as db:
+        async with db.execute("SELECT enabled FROM targets WHERE id = ?", (target_id,)) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            new_val = 0 if int(row["enabled"]) else 1
+        await db.execute("UPDATE targets SET enabled = ? WHERE id = ?", (new_val, target_id))
+        await db.commit()
+        return bool(new_val)
+
+
+async def reso
